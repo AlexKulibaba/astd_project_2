@@ -1,8 +1,7 @@
 """
-models_ml.py — Machine Learning forecasting model (LightGBM).
+models_ml.py — Machine Learning forecasting models (LightGBM, XGBoost).
 
 Uses lag and rolling-window features for recursive multi-step forecasting.
-This demonstrates the ML approach for the complexity bonus.
 """
 
 import numpy as np
@@ -106,6 +105,9 @@ def _create_prediction_features(series, seasonal_period, n_lags, current_preds):
     return np.array(features).reshape(1, -1)
 
 
+# ---------------------------------------------------------------------------
+# LightGBM
+# ---------------------------------------------------------------------------
 def lightgbm_forecast(series, horizon, seasonal_period):
     """
     LightGBM-based recursive multi-step forecasting.
@@ -113,14 +115,6 @@ def lightgbm_forecast(series, horizon, seasonal_period):
     1. Creates lag/rolling features from the training series.
     2. Trains a LightGBM regressor.
     3. Recursively predicts one step at a time for `horizon` steps.
-
-    Args:
-        series: np.array, training series
-        horizon: int, number of steps to forecast
-        seasonal_period: int, seasonal period
-
-    Returns:
-        np.array of length `horizon`
     """
     import lightgbm as lgb
 
@@ -161,9 +155,57 @@ def lightgbm_forecast(series, horizon, seasonal_period):
     return np.array(predictions)
 
 
+# ---------------------------------------------------------------------------
+# XGBoost
+# ---------------------------------------------------------------------------
+def xgboost_forecast(series, horizon, seasonal_period):
+    """
+    XGBoost-based recursive multi-step forecasting.
+
+    Same feature engineering as LightGBM but uses XGBoost as the learner.
+    """
+    from xgboost import XGBRegressor
+
+    series = np.asarray(series, dtype=float)
+    sp = max(1, seasonal_period)
+    n_lags = max(sp * 2, 14)
+
+    # Create training features
+    X_train, y_train = _create_features(series, sp, n_lags)
+
+    if len(X_train) < 10:
+        return np.full(horizon, series[-1])
+
+    # Train XGBoost
+    model = XGBRegressor(
+        n_estimators=200,
+        max_depth=6,
+        learning_rate=0.05,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        verbosity=0,
+        random_state=42,
+    )
+    model.fit(X_train, y_train)
+
+    # Recursive multi-step prediction
+    predictions = []
+    for step in range(horizon):
+        X_pred = _create_prediction_features(
+            series, sp, n_lags, np.array(predictions)
+        )
+        pred = model.predict(X_pred)[0]
+        predictions.append(pred)
+
+    return np.array(predictions)
+
+
+# ---------------------------------------------------------------------------
 # Registry
+# ---------------------------------------------------------------------------
 ML_MODELS = {
     "LightGBM": lightgbm_forecast,
+    "XGBoost": xgboost_forecast,
 }
 
 
@@ -177,5 +219,9 @@ if __name__ == "__main__":
     sp = 12
 
     print("Testing ML models on synthetic data:")
-    pred = lightgbm_forecast(test_series, horizon, sp)
-    print(f"  LightGBM: {pred[:5]}...")
+    for name, model_fn in ML_MODELS.items():
+        try:
+            pred = model_fn(test_series, horizon, sp)
+            print(f"  {name:15s}: {pred[:5]}...")
+        except Exception as e:
+            print(f"  {name:15s}: FAILED — {e}")

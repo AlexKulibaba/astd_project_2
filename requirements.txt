@@ -5,3 +5,5 @@ scikit-learn
 statsmodels
 statsforecast
 lightgbm
+xgboost
+torch
