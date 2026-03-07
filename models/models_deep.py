@@ -38,24 +38,59 @@ def _normalize(series):
     return (series - mu) / sigma, mu, sigma
 
 
-def _train_model(model, X_train, y_train, epochs=300, lr=1e-3, batch_size=32):
-    """Generic PyTorch training loop."""
+def _train_model(model, X_train, y_train, epochs=300, lr=1e-3, batch_size=32,
+                 patience=20, val_frac=0.15):
+    """Generic PyTorch training loop with early stopping."""
+    import copy
+
+    # Split into train / validation (last val_frac of windows)
+    n = len(X_train)
+    n_val = max(1, int(n * val_frac))
+    X_tr, X_val = X_train[:-n_val], X_train[-n_val:]
+    y_tr, y_val = y_train[:-n_val], y_train[-n_val:]
+
     dataset = TensorDataset(
-        torch.tensor(X_train, dtype=torch.float32),
-        torch.tensor(y_train, dtype=torch.float32),
+        torch.tensor(X_tr, dtype=torch.float32),
+        torch.tensor(y_tr, dtype=torch.float32),
     )
-    loader = DataLoader(dataset, batch_size=min(batch_size, len(X_train)), shuffle=True)
+    loader = DataLoader(dataset, batch_size=min(batch_size, len(X_tr)), shuffle=True)
     optimiser = torch.optim.Adam(model.parameters(), lr=lr)
     criterion = nn.MSELoss()
 
+    X_val_t = torch.tensor(X_val, dtype=torch.float32)
+    y_val_t = torch.tensor(y_val, dtype=torch.float32)
+
+    best_val_loss = float('inf')
+    best_state = None
+    wait = 0
+
     model.train()
-    for _ in range(epochs):
+    for epoch in range(epochs):
         for xb, yb in loader:
             optimiser.zero_grad()
             out = model(xb)
             loss = criterion(out, yb)
             loss.backward()
             optimiser.step()
+
+        # Validation check
+        model.eval()
+        with torch.no_grad():
+            val_loss = criterion(model(X_val_t), y_val_t).item()
+        model.train()
+
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            best_state = copy.deepcopy(model.state_dict())
+            wait = 0
+        else:
+            wait += 1
+            if wait >= patience:
+                break
+
+    # Restore best weights
+    if best_state is not None:
+        model.load_state_dict(best_state)
 
 
 def _predict_model(model, last_window):
@@ -119,8 +154,8 @@ def nbeats_forecast(series, horizon, seasonal_period):
     if len(X) < 3:
         return np.full(horizon, series[-1])
 
-    model = _NBeats(input_size, horizon, n_blocks=3, hidden=64)
-    _train_model(model, X, y, epochs=200, lr=1e-3)
+    model = _NBeats(input_size, horizon, n_blocks=5, hidden=128)
+    _train_model(model, X, y, epochs=300, lr=1e-3)
 
     last_window = norm_series[-input_size:]
     pred = _predict_model(model, last_window)
@@ -267,10 +302,25 @@ def tft_forecast(series, horizon, seasonal_period):
 
 
 # ---------------------------------------------------------------------------
+# N-BEATS Multi-Seed Ensemble
+# ---------------------------------------------------------------------------
+def nbeats_ensemble_forecast(series, horizon, seasonal_period, n_seeds=3):
+    """Train N-BEATS with multiple random seeds and average predictions."""
+    preds = []
+    for seed in range(n_seeds):
+        torch.manual_seed(seed * 42 + 7)
+        np.random.seed(seed * 42 + 7)
+        pred = nbeats_forecast(series, horizon, seasonal_period)
+        preds.append(pred)
+    return np.mean(preds, axis=0)
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 DEEP_MODELS = {
     "NBEATS": nbeats_forecast,
+    "NBEATS_Ens": nbeats_ensemble_forecast,
     "PatchTST": patchtst_forecast,
     "TFT": tft_forecast,
 }
