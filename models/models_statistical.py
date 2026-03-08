@@ -74,8 +74,11 @@ def auto_arima(series, horizon, seasonal_period):
 # ---------------------------------------------------------------------------
 # Registry of statistical models
 # ---------------------------------------------------------------------------
+
+# TODO: add more versions of auto arima and run eval
 STATISTICAL_MODELS = {
-    "AutoARIMA": auto_arima,
+    "AutoARIMA_24": auto_arima,
+    "AutoARIMA_12": auto_arima,
 }
 
 

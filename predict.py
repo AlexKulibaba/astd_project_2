@@ -8,15 +8,19 @@ Usage:
 Available models: AutoARIMA, LightGBM, XGBoost, NBEATS, PatchTST, TFT
 """
 
-import sys
 import time
 import argparse
+import sys
+import os
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "models"))
 
 from data_loader import load_all_series, load_tsinfo, SEASONAL_PERIODS, HORIZONS, FREQUENCIES
 from models_statistical import STATISTICAL_MODELS, seasonal_naive
 from models_ml import ML_MODELS
 from models_deep import DEEP_MODELS
+from models_ensemble import ENSEMBLE_MODELS
 from generate_submissions import generate_submission_csvs, validate_submissions
 
 
@@ -26,6 +30,7 @@ def get_all_models():
     all_models.update(STATISTICAL_MODELS)
     all_models.update(ML_MODELS)
     all_models.update(DEEP_MODELS)
+    all_models.update(ENSEMBLE_MODELS)
     return all_models
 
 
@@ -58,7 +63,11 @@ def generate_predictions_single_model(model_name, model_fn, all_data):
         for sid, series in series_dict.items():
             t0 = time.time()
             try:
-                pred = model_fn(series, horizon, sp)
+                # Pass sid for models that use it (e.g. Ensemble)
+                try:
+                    pred = model_fn(series, horizon, sp, sid=sid)
+                except TypeError:
+                    pred = model_fn(series, horizon, sp)
                 pred = np.asarray(pred, dtype=float)
 
                 # Safety: replace NaN/Inf with seasonal naive fallback

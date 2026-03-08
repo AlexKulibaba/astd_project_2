@@ -38,24 +38,59 @@ def _normalize(series):
     return (series - mu) / sigma, mu, sigma
 
 
-def _train_model(model, X_train, y_train, epochs=300, lr=1e-3, batch_size=32):
-    """Generic PyTorch training loop."""
+def _train_model(model, X_train, y_train, epochs=300, lr=1e-3, batch_size=32,
+                 patience=20, val_frac=0.15):
+    """Generic PyTorch training loop with early stopping."""
+    import copy
+
+    # Split into train / validation (last val_frac of windows)
+    n = len(X_train)
+    n_val = max(1, int(n * val_frac))
+    X_tr, X_val = X_train[:-n_val], X_train[-n_val:]
+    y_tr, y_val = y_train[:-n_val], y_train[-n_val:]
+
     dataset = TensorDataset(
-        torch.tensor(X_train, dtype=torch.float32),
-        torch.tensor(y_train, dtype=torch.float32),
+        torch.tensor(X_tr, dtype=torch.float32),
+        torch.tensor(y_tr, dtype=torch.float32),
     )
-    loader = DataLoader(dataset, batch_size=min(batch_size, len(X_train)), shuffle=True)
+    loader = DataLoader(dataset, batch_size=min(batch_size, len(X_tr)), shuffle=True)
     optimiser = torch.optim.Adam(model.parameters(), lr=lr)
     criterion = nn.MSELoss()
 
+    X_val_t = torch.tensor(X_val, dtype=torch.float32)
+    y_val_t = torch.tensor(y_val, dtype=torch.float32)
+
+    best_val_loss = float('inf')
+    best_state = None
+    wait = 0
+
     model.train()
-    for _ in range(epochs):
+    for epoch in range(epochs):
         for xb, yb in loader:
             optimiser.zero_grad()
             out = model(xb)
             loss = criterion(out, yb)
             loss.backward()
             optimiser.step()
+
+        # Validation check
+        model.eval()
+        with torch.no_grad():
+            val_loss = criterion(model(X_val_t), y_val_t).item()
+        model.train()
+
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            best_state = copy.deepcopy(model.state_dict())
+            wait = 0
+        else:
+            wait += 1
+            if wait >= patience:
+                break
+
+    # Restore best weights
+    if best_state is not None:
+        model.load_state_dict(best_state)
 
 
 def _predict_model(model, last_window):
@@ -73,7 +108,7 @@ def _predict_model(model, last_window):
 class _NBeatsBlock(nn.Module):
     """Single N-BEATS block with fully connected layers."""
 
-    def __init__(self, input_size, horizon, hidden=128, n_layers=3):
+    def __init__(self, input_size, horizon, hidden=512, n_layers=4):
         super().__init__()
         layers = [nn.Linear(input_size, hidden), nn.ReLU()]
         for _ in range(n_layers - 1):
@@ -90,10 +125,10 @@ class _NBeatsBlock(nn.Module):
 class _NBeats(nn.Module):
     """N-BEATS: stacked blocks with residual connections."""
 
-    def __init__(self, input_size, horizon, n_blocks=3, hidden=128):
+    def __init__(self, input_size, horizon, n_blocks=30, hidden=512):
         super().__init__()
         self.blocks = nn.ModuleList(
-            [_NBeatsBlock(input_size, horizon, hidden) for _ in range(n_blocks)]
+            [_NBeatsBlock(input_size, horizon, hidden=hidden, n_layers=4) for _ in range(n_blocks)]
         )
 
     def forward(self, x):
@@ -106,11 +141,18 @@ class _NBeats(nn.Module):
         return forecast
 
 
-def nbeats_forecast(series, horizon, seasonal_period):
-    """N-BEATS forecasting."""
+def nbeats_forecast(series, horizon, seasonal_period, input_multiplier=None):
+    """N-BEATS forecasting (single model)."""
     series = np.asarray(series, dtype=float)
     sp = max(1, seasonal_period)
-    input_size = min(max(2 * horizon, 2 * sp), len(series) - horizon)
+    
+    if input_multiplier is not None:
+        input_size = horizon * input_multiplier
+        if input_size > len(series) - horizon:
+            input_size = len(series) - horizon
+    else:
+        input_size = min(max(2 * horizon, 2 * sp), len(series) - horizon)
+        
     input_size = max(input_size, horizon)  # at least horizon
 
     norm_series, mu, sigma = _normalize(series)
@@ -119,8 +161,10 @@ def nbeats_forecast(series, horizon, seasonal_period):
     if len(X) < 3:
         return np.full(horizon, series[-1])
 
-    model = _NBeats(input_size, horizon, n_blocks=3, hidden=64)
-    _train_model(model, X, y, epochs=200, lr=1e-3)
+    # Best setup for M1 based on paper: 30 blocks, width 512
+    model = _NBeats(input_size, horizon, n_blocks=30, hidden=512)
+    # Batch size 128 is better for M1 efficiency with larger models
+    _train_model(model, X, y, epochs=300, lr=1e-3, batch_size=128, patience=20)
 
     last_window = norm_series[-input_size:]
     pred = _predict_model(model, last_window)
@@ -267,12 +311,44 @@ def tft_forecast(series, horizon, seasonal_period):
 
 
 # ---------------------------------------------------------------------------
+# N-BEATS Multi-Seed Ensemble
+# ---------------------------------------------------------------------------
+def nbeats_ensemble_forecast(series, horizon, seasonal_period):
+    """
+    Train N-BEATS with multiple input lengths (as per the paper) and average.
+    The paper uses input lengths of 2H, 3H, 4H, 5H, 6H, 7H.
+    """
+    preds = []
+    multipliers = [2, 3, 4, 5, 6, 7]
+    valid_multipliers = [m for m in multipliers if m * horizon <= len(series) - horizon]
+    
+    # If series is too short, just fall back to whatever fits
+    if not valid_multipliers:
+        valid_multipliers = [min(multipliers)]
+        
+    for m in valid_multipliers:
+        # Set seeds for reproducibility
+        torch.manual_seed(m * 42 + 7)
+        np.random.seed(m * 42 + 7)
+        pred = nbeats_forecast(series, horizon, seasonal_period, input_multiplier=m)
+        preds.append(pred)
+        
+    return np.mean(preds, axis=0)
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 DEEP_MODELS = {
     "NBEATS": nbeats_forecast,
+    "NBEATS_Ens": nbeats_ensemble_forecast,
     "PatchTST": patchtst_forecast,
     "TFT": tft_forecast,
+}
+# TODO: add more versions of nbeats and run eval
+NBEATS_VERSIONS = {
+    "NBEATS": nbeats_forecast,
+    "NBEATS_Ens": nbeats_ensemble_forecast,
 }
 
 
