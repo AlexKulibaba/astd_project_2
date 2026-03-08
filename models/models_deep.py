@@ -345,6 +345,11 @@ DEEP_MODELS = {
     "PatchTST": patchtst_forecast,
     "TFT": tft_forecast,
 }
+# TODO: add more versions of nbeats and run eval
+NBEATS_VERSIONS = {
+    "NBEATS": nbeats_forecast,
+    "NBEATS_Ens": nbeats_ensemble_forecast,
+}
 
 
 if __name__ == "__main__":
